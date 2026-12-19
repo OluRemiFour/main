@@ -33,6 +33,7 @@ CORS_ALLOW_HEADERS: tuple[str, ...] = (
     "traceparent",
     "X-Metrics-Token",
     "X-Harpocrates-Retention-Class",
+    "X-Job-Token",
 )
 
 # Response headers a cross-origin browser client is allowed to read. The

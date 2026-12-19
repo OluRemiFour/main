@@ -1386,6 +1386,38 @@ def _cancelled_result(reason: str | None = None) -> dict[str, Any]:
     return {"cancelled": True, "reason": text}
 
 
+def _generate_job_token() -> str:
+    """Return a URL-safe base64-encoded capability token with 32 bytes of entropy.
+
+    Uses :func:`os.urandom` (a CSPRNG) to source the bytes, then encodes them
+    without padding so the value is safe to embed directly in an HTTP header.
+    """
+    import os as _os
+    raw = _os.urandom(32)
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _token_digest(token: str) -> str:
+    """Return the SHA-256 hex digest of *token* (UTF-8 encoded)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_job_token(job: dict[str, Any], token: str | None) -> bool:
+    """Return True when *token* matches the stored digest on *job*.
+
+    Returns False for any absent, empty, or mismatched token, and also for
+    jobs that pre-date capability issuance (no ``_token_digest`` stored).
+    The comparison is constant-time (via :func:`hmac.compare_digest`) so
+    timing side-channels cannot distinguish wrong-token from no-digest.
+    """
+    import hmac as _hmac
+    stored = job.get("_token_digest")
+    if not stored or not token:
+        return False
+    candidate = _token_digest(token)
+    return _hmac.compare_digest(stored, candidate)
+
+
 def enqueue_job(
     job_type: str,
     payload: dict[str, Any],
@@ -1395,8 +1427,13 @@ def enqueue_job(
     deadline_at: datetime | None = None,
     deadline_seconds: float | None = None,
     now: datetime | None = None,
-) -> int:
-    """Enqueue a background job and return its job id.
+) -> tuple[int, str]:
+    """Enqueue a background job and return ``(job_id, job_token)``.
+
+    *job_token* is a cryptographically random capability token (32 bytes of
+    entropy, URL-safe base64 without padding) that the caller must supply on
+    every subsequent job access request via the ``X-Job-Token`` header.  Only
+    the token's SHA-256 digest is stored; the raw value is never persisted.
 
     Expensive video jobs (``embed``, ``extract``) are bounded per tenant via
     ``max_queued_per_tenant`` (or ``WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT``).
@@ -1440,6 +1477,7 @@ def enqueue_job(
                 job_type=job_type,
             )
 
+    token = _generate_job_token()
     job_id = _next_job_id
     _next_job_id += 1
     record: dict[str, Any] = {
@@ -1448,6 +1486,7 @@ def enqueue_job(
         "tenant_id": resolved_tenant,
         "payload": payload,
         "_trace_context": job_trace_context(),
+        "_token_digest": _token_digest(token),
         "status": "pending",
         "result": None,
         "progress": None,
@@ -1459,7 +1498,7 @@ def enqueue_job(
     if resolved_deadline is not None:
         record["deadline_at"] = resolved_deadline.isoformat()
     _JOBS[job_id] = record
-    return job_id
+    return job_id, token
 
 
 def get_job(job_id: int) -> dict[str, Any] | None:

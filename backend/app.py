@@ -75,6 +75,7 @@ from db import (
     enqueue_job,
     get_job,
     cancel_job,
+    verify_job_token,
 )
 try:
     from registration_reconcile import (
@@ -1938,7 +1939,7 @@ def create_app() -> Flask:
                         "contract_id": validated_contract_id,
                         "intent_digest": intent_digest,
                     },
-                )
+                )  # token discarded — verify_tx is an internal fire-and-forget job
 
         status = 201 if created else 200
         body = {"ok": True, "db_event": db_event, "created": created}
@@ -2292,18 +2293,43 @@ def create_app() -> Flask:
 
         return jsonify({"ok": True, "proof": proof})
 
-    @app.get("/api/jobs/<int:job_id>")
-    def get_job_status(job_id: int):
+    def _job_not_found():
+        """Uniform 404 for unknown job id or wrong capability token.
+
+        Returns the same response body regardless of whether the job id
+        exists, so callers cannot distinguish enumeration from auth failure.
+        """
+        return error_response(code=NOT_FOUND, message="Job not found", status=404)
+
+    def _resolve_job_with_capability(job_id: int):
+        """Return the job dict when the request carries a valid X-Job-Token.
+
+        Returns ``None`` in every other case: unknown id, absent/empty token,
+        wrong token, or a legacy job record that pre-dates capability issuance
+        (no digest stored).  Callers must respond with ``_job_not_found()``.
+        """
+        token = (request.headers.get("X-Job-Token") or "").strip()
+        if not token:
+            return None
         job = get_job(job_id)
         if not job:
-            return jsonify({"error": "Job not found"}), 404
+            return None
+        if not verify_job_token(job, token):
+            return None
+        return job
+
+    @app.get("/api/jobs/<int:job_id>")
+    def get_job_status(job_id: int):
+        job = _resolve_job_with_capability(job_id)
+        if not job:
+            return _job_not_found()
         return jsonify({"ok": True, "job": public_job_view(job)})
 
     @app.get("/api/jobs/<int:job_id>/download")
     def download_job_result(job_id: int):
-        job = get_job(job_id)
+        job = _resolve_job_with_capability(job_id)
         if not job:
-            return jsonify({"error": "Job not found"}), 404
+            return _job_not_found()
         if job.get("purged"):
             return error_response(
                 code=GONE,
@@ -2312,7 +2338,6 @@ def create_app() -> Flask:
             )
         if job["type"] != "embed" or job["status"] != "completed":
             return jsonify({"error": "No output available for download"}), 400
-            
         output_path = get_job_output_path(job_id)
         if not output_path.exists():
             return error_response(
@@ -2320,12 +2345,12 @@ def create_app() -> Flask:
                 message="Job output has been purged",
                 status=410,
             )
-            
+
         result = job.get("result", {})
         etag = result.get("embedded_hash")
         if not etag:
             etag = sha256_file(output_path)
-            
+
         response = send_file(
             output_path,
             mimetype="video/mp4",
@@ -2344,11 +2369,14 @@ def create_app() -> Flask:
             _db_event_header = _format_db_event_header(result["db_event"])
             if _db_event_header:
                 response.headers["X-Harpocrates-Db-Event"] = _db_event_header
-            
+
         return response
 
     @app.post("/api/jobs/<int:job_id>/cancel")
     def cancel_job_endpoint(job_id: int):
+        job = _resolve_job_with_capability(job_id)
+        if not job:
+            return _job_not_found()
         if cancel_job(job_id):
             return jsonify({"ok": True, "message": "Job cancelled"})
         return jsonify({"error": "Job cannot be cancelled or not found"}), 400
