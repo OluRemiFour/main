@@ -2351,8 +2351,9 @@ def create_app() -> Flask:
 
         Returns the same response body regardless of whether the job id
         exists, so callers cannot distinguish enumeration from auth failure.
+        Keeps the legacy flat ``{"error": ...}`` shape these routes always used.
         """
-        return error_response(code=NOT_FOUND, message="Job not found", status=404)
+        return jsonify({"error": "Job not found"}), 404
 
     def _resolve_job_with_capability(job_id: int):
         """Return the job dict when the request carries a valid X-Job-Token.
